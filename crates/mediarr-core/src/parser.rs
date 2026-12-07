@@ -106,11 +106,12 @@ fn map_hunch_result(result: &hunch::HunchResult, original_filename: &str) -> Res
     let source = result.source().map(|s| s.to_owned());
     let language = result.language().map(|s| s.to_owned());
 
-    // Container: prefer hunch, fallback to extension from filename
-    let container = result
-        .container()
-        .map(|s| s.to_owned())
-        .unwrap_or_else(|| extract_extension(original_filename));
+    // Container: the real extension wins; hunch can read a release-name token
+    // such as "ass" as a container. Its guess is only used without an extension.
+    let container = match extract_extension(original_filename) {
+        ext if !ext.is_empty() => ext,
+        _ => result.container().map(|s| s.to_owned()).unwrap_or_default(),
+    };
 
     // Post-parse normalisation: a bare single-digit season-like token at the
     // tail of the title ("Fumetsu no Anata e S3") is part of the show's name,
@@ -1214,5 +1215,68 @@ mod tests {
         let (result, _) = merge_folder_context(file, &ctx);
         assert_eq!(result.title, "lioness");
         assert_eq!(result.year, Some(2016));
+    }
+
+    // -----------------------------------------------------------------------
+    // {ext} source: the real file extension wins over hunch's container (D-01)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ass_token_in_release_name_keeps_real_extension() {
+        let info = parse_filename("Some.Show.S01E01.ass.1080p.WEB.mp4").unwrap();
+        assert_eq!(info.container, "mp4");
+    }
+
+    #[test]
+    fn ass_token_with_context_keeps_real_extension_lowercased() {
+        let info = parse_with_context(
+            "Some.Show.S01E02.ass.1080p.WEB.MP4",
+            &["Some.Show.S01E01.ass.1080p.WEB.mp4"],
+        )
+        .unwrap();
+        assert_eq!(info.container, "mp4");
+    }
+
+    #[test]
+    fn ass_token_renders_with_real_extension() {
+        let info = parse_filename("Some.Show.S01E01.ass.1080p.WEB.mp4").unwrap();
+        let path = crate::template::TemplateEngine::new()
+            .render("{title} - S{season:02}E{episode:02}.{ext}", &info)
+            .unwrap();
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            "Some Show - S01E01.mp4"
+        );
+    }
+
+    #[test]
+    fn no_extension_falls_back_to_hunch_container_without_panic() {
+        let info = parse_filename("Some Show S01E01").unwrap();
+        // hunch's guess or empty; never a panic.
+        assert!(!info.container.contains('.'));
+    }
+
+    #[test]
+    fn folder_context_never_changes_container() {
+        let file = MediaInfo {
+            title: "Some Show".into(),
+            media_type: MediaType::Series,
+            episodes: vec![1],
+            container: "mp4".into(),
+            ..Default::default()
+        };
+        let folder = |title: &str| MediaInfo {
+            title: title.into(),
+            season: Some(1),
+            container: "ass".into(),
+            confidence: ParseConfidence::Medium,
+            ..Default::default()
+        };
+        let ctx = FolderContext {
+            parent: Some(folder("Some Show")),
+            grandparent: Some(folder("Shows")),
+        };
+        let (result, _) = merge_folder_context(file, &ctx);
+        assert_eq!(result.container, "mp4");
     }
 }
