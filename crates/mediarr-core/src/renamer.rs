@@ -77,7 +77,12 @@ impl Renamer {
         let mut seen_dests: HashSet<PathBuf> = HashSet::new();
 
         for entry in &plan.entries {
-            match resolve_conflict(self.conflict_strategy, entry, &seen_dests) {
+            if let Some(noop) = noop_result(entry) {
+                seen_dests.insert(entry.dest_path.clone());
+                results.push(noop);
+                continue;
+            }
+            match resolve_conflict(self.operation, self.conflict_strategy, entry, &seen_dests) {
                 ConflictResolution::Skip { error } => {
                     debug!(
                         source = %entry.source_path.display(),
@@ -126,28 +131,38 @@ impl Renamer {
         let mut seen_dests: HashSet<PathBuf> = HashSet::new();
 
         for entry in &plan.entries {
+            if let Some(noop) = noop_result(entry) {
+                seen_dests.insert(entry.dest_path.clone());
+                results.push(noop);
+                continue;
+            }
+
             // Determine effective destination via shared conflict-resolution logic.
-            let (effective_dest, overwrite) =
-                match resolve_conflict(self.conflict_strategy, entry, &seen_dests) {
-                    ConflictResolution::Skip { error } => {
-                        info!(
-                            source = %entry.source_path.display(),
-                            dest = %entry.dest_path.display(),
-                            "{error}"
-                        );
-                        results.push(RenameResult {
-                            source_path: entry.source_path.clone(),
-                            dest_path: entry.dest_path.clone(),
-                            success: false,
-                            error: Some(error),
-                        });
-                        continue;
-                    }
-                    ConflictResolution::Proceed {
-                        effective_dest,
-                        overwrite,
-                    } => (effective_dest, overwrite),
-                };
+            let (effective_dest, overwrite) = match resolve_conflict(
+                self.operation,
+                self.conflict_strategy,
+                entry,
+                &seen_dests,
+            ) {
+                ConflictResolution::Skip { error } => {
+                    info!(
+                        source = %entry.source_path.display(),
+                        dest = %entry.dest_path.display(),
+                        "{error}"
+                    );
+                    results.push(RenameResult {
+                        source_path: entry.source_path.clone(),
+                        dest_path: entry.dest_path.clone(),
+                        success: false,
+                        error: Some(error),
+                    });
+                    continue;
+                }
+                ConflictResolution::Proceed {
+                    effective_dest,
+                    overwrite,
+                } => (effective_dest, overwrite),
+            };
 
             // Overwrite strategy may need to remove the existing file before move/copy.
             if overwrite && effective_dest.exists() {
@@ -298,6 +313,17 @@ fn verify_copy(src: &Path, dest: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// A plan entry whose destination is exactly its source is a successful no-op:
+/// no filesystem call is made, so no strategy can touch the file.
+fn noop_result(entry: &RenamePlanEntry) -> Option<RenameResult> {
+    (entry.dest_path == entry.source_path).then(|| RenameResult {
+        source_path: entry.source_path.clone(),
+        dest_path: entry.source_path.clone(),
+        success: true,
+        error: None,
+    })
+}
+
 /// Outcome of conflict resolution for a single rename entry.
 ///
 /// Centralizes the decision tree shared between `dry_run` and `execute` so
@@ -317,12 +343,36 @@ enum ConflictResolution {
 /// Decide how to handle a potential conflict for one entry, given the
 /// configured strategy and the set of destinations already claimed in this
 /// batch.
+///
+/// A destination that exists but is the source file itself (a case-only rename
+/// on a case-insensitive filesystem) is never a conflict for a move, so
+/// `Overwrite` can never remove the source. A copy onto itself would truncate
+/// the file, so it is skipped.
 fn resolve_conflict(
+    operation: RenameOperation,
     strategy: ConflictStrategy,
     entry: &RenamePlanEntry,
     seen_dests: &HashSet<PathBuf>,
 ) -> ConflictResolution {
-    let conflict = entry.dest_path.exists() || seen_dests.contains(&entry.dest_path);
+    let dest_exists = entry.dest_path.exists();
+    let claimed = seen_dests.contains(&entry.dest_path);
+
+    if dest_exists
+        && !claimed
+        && same_file::is_same_file(&entry.source_path, &entry.dest_path).unwrap_or(false)
+    {
+        return match operation {
+            RenameOperation::Move => ConflictResolution::Proceed {
+                effective_dest: entry.dest_path.clone(),
+                overwrite: false,
+            },
+            RenameOperation::Copy => ConflictResolution::Skip {
+                error: "skipped: destination is the source file".into(),
+            },
+        };
+    }
+
+    let conflict = dest_exists || claimed;
 
     if !conflict {
         return ConflictResolution::Proceed {
@@ -385,6 +435,109 @@ fn resolve_numeric_suffix(dest: &Path, seen: &HashSet<PathBuf>) -> Result<PathBu
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    // -----------------------------------------------------------------------
+    // Source-is-destination guards (D-06)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn execute_source_equals_dest_is_noop_for_every_strategy() {
+        for strategy in [
+            ConflictStrategy::Skip,
+            ConflictStrategy::Overwrite,
+            ConflictStrategy::NumericSuffix,
+        ] {
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("Show - S01E01.mkv");
+            std::fs::write(&file, b"episode").unwrap();
+
+            let plan = RenamePlan {
+                entries: vec![RenamePlanEntry {
+                    source_path: file.clone(),
+                    dest_path: file.clone(),
+                }],
+            };
+            let results = Renamer::new(RenameOperation::Move, strategy, true).execute(&plan);
+
+            assert_eq!(results.len(), 1);
+            assert!(results[0].success, "{strategy:?}: {:?}", results[0].error);
+            assert_eq!(results[0].dest_path, file);
+            assert_eq!(std::fs::read(&file).unwrap(), b"episode", "{strategy:?}");
+            assert_eq!(dir_entries(dir.path()), vec!["Show - S01E01.mkv"]);
+        }
+    }
+
+    #[test]
+    fn dry_run_source_equals_dest_is_noop_success() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("Show - S01E01.mkv");
+        std::fs::write(&file, b"episode").unwrap();
+
+        let plan = RenamePlan {
+            entries: vec![RenamePlanEntry {
+                source_path: file.clone(),
+                dest_path: file.clone(),
+            }],
+        };
+        let results =
+            Renamer::new(RenameOperation::Move, ConflictStrategy::Skip, true).dry_run(&plan);
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].success);
+        assert_eq!(results[0].dest_path, file);
+    }
+
+    #[test]
+    fn overwrite_case_only_rename_never_deletes_source() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("the son - s01e01.mkv");
+        std::fs::write(&src, b"original bytes").unwrap();
+        let dest = dir.path().join("The Son - S01E01.mkv");
+
+        let plan = RenamePlan {
+            entries: vec![RenamePlanEntry {
+                source_path: src,
+                dest_path: dest.clone(),
+            }],
+        };
+        let results =
+            Renamer::new(RenameOperation::Move, ConflictStrategy::Overwrite, true).execute(&plan);
+
+        assert!(results[0].success, "{:?}", results[0].error);
+        assert_eq!(dir_entries(dir.path()), vec!["The Son - S01E01.mkv"]);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original bytes");
+    }
+
+    #[test]
+    fn copy_onto_same_file_is_skipped_and_source_untouched() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("a.mkv");
+        std::fs::write(&src, b"original bytes").unwrap();
+        // A hard link is the same file under another name on every filesystem.
+        let dest = dir.path().join("b.mkv");
+        std::fs::hard_link(&src, &dest).unwrap();
+
+        let plan = RenamePlan {
+            entries: vec![RenamePlanEntry {
+                source_path: src.clone(),
+                dest_path: dest,
+            }],
+        };
+        let results =
+            Renamer::new(RenameOperation::Copy, ConflictStrategy::Overwrite, true).execute(&plan);
+
+        assert!(!results[0].success);
+        assert_eq!(std::fs::read(&src).unwrap(), b"original bytes");
+    }
 
     // -----------------------------------------------------------------------
     // Dry-run tests
@@ -704,7 +857,8 @@ mod tests {
     #[test]
     fn conflict_numeric_suffix_increments_past_existing() {
         let dir = TempDir::new().unwrap();
-        let src = dir.path().join("movie.mkv");
+        // Distinct name: "movie.mkv" and "Movie.mkv" are one file on case-insensitive filesystems.
+        let src = dir.path().join("source.mkv");
         std::fs::write(&src, b"data").unwrap();
         let dest = dir.path().join("Movie.mkv");
         std::fs::write(&dest, b"original").unwrap();

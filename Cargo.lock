@@ -2428,6 +2428,7 @@ dependencies = [
  "notify-debouncer-full",
  "regex",
  "rusqlite",
+ "same-file",
  "sanitize-filename",
  "serde",
  "serde_json",

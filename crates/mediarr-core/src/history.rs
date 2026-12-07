@@ -153,7 +153,11 @@ impl HistoryDb {
         results: &[RenameResult],
         media_info_map: &std::collections::HashMap<String, MediaInfo>,
     ) -> Result<String> {
-        let succeeded: Vec<_> = results.iter().filter(|r| r.success).collect();
+        // No-op results (source == dest) moved nothing, so there is nothing to undo.
+        let succeeded: Vec<_> = results
+            .iter()
+            .filter(|r| r.success && r.source_path != r.dest_path)
+            .collect();
         if succeeded.is_empty() {
             return Ok(String::new());
         }
@@ -724,6 +728,25 @@ mod tests {
             language: Some("en".to_string()),
             confidence: ParseConfidence::High,
         }
+    }
+
+    #[test]
+    fn record_rename_results_skips_noop_results() {
+        let dir = TempDir::new().unwrap();
+        let db = HistoryDb::open(&dir.path().join("test.db")).unwrap();
+        let file = dir.path().join("Show - S01E01.mkv");
+        std::fs::write(&file, b"ep").unwrap();
+
+        let results = vec![RenameResult {
+            source_path: file.clone(),
+            dest_path: file,
+            success: true,
+            error: None,
+        }];
+        let batch_id = db
+            .record_rename_results(&results, &std::collections::HashMap::new())
+            .unwrap();
+        assert!(batch_id.is_empty(), "no-op must not be recorded");
     }
 
     fn make_record(batch_id: &str, source: &Path, dest: &Path, size: u64) -> RenameRecord {
