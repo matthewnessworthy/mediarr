@@ -17,6 +17,7 @@
 //! the `hunch` crate is never patched.
 
 use mediarr_core::config::Config;
+use mediarr_core::renamer::{RenamePlan, RenamePlanEntry, Renamer};
 use mediarr_core::scanner::Scanner;
 use std::fs;
 use std::path::Path;
@@ -81,9 +82,14 @@ fn scan_folder_series_proposed_path_renders_year_once() {
         .find(|r| r.source_path.file_name().unwrap() == LIONESS_E01)
         .expect("episode 01 result");
 
-    let (folder, file) = last_two_components(&e01.proposed_path);
-    assert_eq!(folder, "Lioness (2016)");
-    assert_eq!(file, "Lioness (2016) - S03E01.mkv");
+    // In-place series keep their source folder as-is; the file name renders the year once.
+    assert_eq!(
+        e01.proposed_path,
+        source
+            .path()
+            .join(LIONESS_FOLDER)
+            .join("Lioness (2016) - S03E01.mkv")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -139,9 +145,8 @@ fn scan_folder_bare_season_token_renames_in_place_without_renesting() {
         .find(|r| r.source_path.file_name().unwrap() == FUMETSU_E01)
         .expect("episode 01 result");
 
-    // The folder component proves the raw-string arm of in_place_proposed_path
-    // matches once the title is correct: the file is renamed inside its
-    // existing directory rather than nested one level deeper.
+    // In in-place mode series always stay in their source directory: the file
+    // is renamed inside its existing directory rather than nested one level deeper.
     let (folder, file) = last_two_components(&e01.proposed_path);
     assert_eq!(folder, "Fumetsu no Anata e S3");
     assert_eq!(file, "Fumetsu no Anata e S3 - S01E01.mkv");
@@ -159,4 +164,154 @@ fn scan_file_keeps_bare_season_token_in_series_title() {
     assert_eq!(r.media_info.title, "Fumetsu no Anata e S3");
     assert_eq!(r.media_info.episodes, vec![1]);
     assert_eq!(r.media_info.season, Some(1));
+}
+
+// ---------------------------------------------------------------------------
+// In-place series rename: no new folder (D-01)
+// ---------------------------------------------------------------------------
+
+const YELLOWJACKETS: &str = "yellowjackets.s04e03.1080p.web.h264-cakes[EZTVx.to].mkv";
+const CAMPUS_FOLDER: &str = "Campus.Drivers.S01.DUAL.1080p.WEBRip.x265-KONTRAST";
+const CAMPUS_E06: &str = "Campus.Drivers.S01E06.DUAL.1080p.WEBRip.x265-KONTRAST.mkv";
+
+#[test]
+fn in_place_series_file_renamed_in_its_own_directory() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join(YELLOWJACKETS), b"ep").unwrap();
+
+    let results = Scanner::new(Config::default())
+        .scan_folder(root.path())
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].proposed_path,
+        root.path().join("Yellowjackets - S04E03.mkv")
+    );
+}
+
+#[test]
+fn in_place_series_scan_file_renamed_in_its_own_directory() {
+    let root = TempDir::new().unwrap();
+    let video = root.path().join(YELLOWJACKETS);
+    fs::write(&video, b"ep").unwrap();
+
+    let r = Scanner::new(Config::default()).scan_file(&video).unwrap();
+    assert_eq!(
+        r.proposed_path,
+        root.path().join("Yellowjackets - S04E03.mkv")
+    );
+}
+
+#[test]
+fn in_place_series_in_release_folder_keeps_that_folder() {
+    let root = TempDir::new().unwrap();
+    let release = root.path().join(CAMPUS_FOLDER);
+    fs::create_dir(&release).unwrap();
+    fs::write(release.join(CAMPUS_E06), b"ep").unwrap();
+
+    let results = Scanner::new(Config::default())
+        .scan_folder(root.path())
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].proposed_path,
+        release.join("Campus Drivers - S01E06.mkv")
+    );
+}
+
+#[test]
+fn in_place_series_in_show_folder_unchanged() {
+    let root = TempDir::new().unwrap();
+    let show = root.path().join("The Son");
+    fs::create_dir(&show).unwrap();
+    fs::write(show.join("The.Son.S01E03.1080p.WEB.h264-ETHEL.mkv"), b"ep").unwrap();
+
+    let results = Scanner::new(Config::default())
+        .scan_folder(root.path())
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].proposed_path, show.join("The Son - S01E03.mkv"));
+}
+
+#[test]
+fn in_place_movie_still_gets_title_folder() {
+    let root = TempDir::new().unwrap();
+    fs::write(
+        root.path()
+            .join("The Mosquito Bowl 2026 1080p WEB-DL HEVC x265 5.1 BONE.mkv"),
+        b"movie",
+    )
+    .unwrap();
+
+    let results = Scanner::new(Config::default())
+        .scan_folder(root.path())
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].proposed_path,
+        root.path()
+            .join("The Mosquito Bowl (2026)")
+            .join("The Mosquito Bowl (2026).mkv")
+    );
+}
+
+#[test]
+fn output_dir_series_still_nests_in_title_folder() {
+    let root = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    fs::write(root.path().join(YELLOWJACKETS), b"ep").unwrap();
+
+    let mut config = Config::default();
+    config.general.output_dir = Some(out.path().to_path_buf());
+    let results = Scanner::new(config).scan_folder(root.path()).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].proposed_path,
+        out.path()
+            .join("Yellowjackets")
+            .join("Yellowjackets - S04E03.mkv")
+    );
+}
+
+#[test]
+fn in_place_series_scan_then_rename_creates_no_directory() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join(YELLOWJACKETS), b"ep").unwrap();
+    let release = root.path().join(CAMPUS_FOLDER);
+    fs::create_dir(&release).unwrap();
+    fs::write(release.join(CAMPUS_E06), b"ep").unwrap();
+
+    let config = Config::default();
+    let results = Scanner::new(config.clone())
+        .scan_folder(root.path())
+        .unwrap();
+    assert_eq!(results.len(), 2);
+
+    let plan = RenamePlan {
+        entries: results
+            .iter()
+            .map(|r| RenamePlanEntry {
+                source_path: r.source_path.clone(),
+                dest_path: r.proposed_path.clone(),
+            })
+            .collect(),
+    };
+    let exec = Renamer::from_config(&config.general).execute(&plan);
+    assert!(exec.iter().all(|r| r.success), "renames failed: {exec:?}");
+    for r in &results {
+        assert!(r.proposed_path.exists(), "missing {:?}", r.proposed_path);
+    }
+
+    let mut entries: Vec<String> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec![
+            CAMPUS_FOLDER.to_owned(),
+            "Yellowjackets - S04E03.mkv".to_owned()
+        ]
+    );
 }

@@ -18,11 +18,14 @@ use crate::subtitle::SubtitleDiscovery;
 use crate::template::TemplateEngine;
 use crate::types::{FolderContext, MediaType, ParseConfidence, ScanFilter, ScanResult, ScanStatus};
 
-/// Build the proposed path for in-place mode, avoiding re-nesting when the
-/// source file is already inside a directory that represents the same media as
-/// the template's top-level folder component.
+/// Build the proposed path for in-place mode (no `output_dir`).
 ///
-/// Two equivalence checks are performed against the source's immediate parent
+/// **Series/anime are renamed in place:** only the rendered file name is used,
+/// in the source's own directory. No folder is created or replaced.
+///
+/// **Movies** avoid re-nesting when the source file is already inside a
+/// directory that represents the same media as the template's top-level folder
+/// component. Two equivalence checks are performed against the source's immediate parent
 /// directory name, in order:
 ///
 /// 1. **Raw-string match** — the parent directory name equals the template's
@@ -37,12 +40,18 @@ use crate::types::{FolderContext, MediaType, ParseConfidence, ScanFilter, ScanRe
 /// If either check matches, the source's grandparent is used as the join base
 /// (so the messy parent is replaced by the clean template folder). Otherwise,
 /// the template path is joined to the source's parent directory as before.
-fn in_place_proposed_path(
+pub fn in_place_proposed_path(
     source: &Path,
     template_relative: &Path,
     info: &crate::types::MediaInfo,
 ) -> PathBuf {
     let source_parent = source.parent().unwrap_or_else(|| Path::new(""));
+
+    if info.media_type == MediaType::Series {
+        if let Some(name) = template_relative.file_name() {
+            return source_parent.join(name);
+        }
+    }
 
     if let Some(template_first_component) = template_relative.components().next() {
         let template_dir = template_first_component.as_os_str();

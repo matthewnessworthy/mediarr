@@ -38,8 +38,8 @@ pub fn preview_template(template: String, media_info: MediaInfo) -> CommandResul
 }
 
 /// Preview a proposed path for a file, applying the same base-directory logic
-/// as the scanner: if `output_dir` is configured, prepend it; otherwise prepend
-/// the source file's parent directory (in-place rename).
+/// as the scanner: if `output_dir` is configured, prepend it; otherwise apply
+/// the scanner's in-place rule (`scanner::in_place_proposed_path`).
 #[tauri::command]
 pub fn preview_proposed_path(
     config: State<'_, ManagedConfig>,
@@ -54,10 +54,11 @@ pub fn preview_proposed_path(
     let proposed_path = if let Some(ref output_dir) = config.general.output_dir {
         output_dir.join(&relative_path)
     } else {
-        Path::new(&source_path)
-            .parent()
-            .unwrap_or_else(|| Path::new(""))
-            .join(&relative_path)
+        mediarr_core::scanner::in_place_proposed_path(
+            Path::new(&source_path),
+            &relative_path,
+            &media_info,
+        )
     };
 
     Ok(proposed_path.to_string_lossy().into_owned())
