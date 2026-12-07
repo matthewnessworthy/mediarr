@@ -167,7 +167,7 @@ fn persist_active_state(
 ///
 /// Thin wrapper around `HistoryDb::execute_review_rename`. Rejects stale entries
 /// where the source file no longer exists.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn approve_review_entry(
     config: State<'_, ManagedConfig>,
     db: State<'_, ManagedDb>,

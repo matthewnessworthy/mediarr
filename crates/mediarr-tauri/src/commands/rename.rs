@@ -20,7 +20,7 @@ pub struct RenameEntry {
 }
 
 /// Validate a rename plan without touching the filesystem.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn dry_run_renames(
     config: State<'_, ManagedConfig>,
     entries: Vec<RenameEntry>,
@@ -43,7 +43,7 @@ pub fn dry_run_renames(
 ///
 /// Records successful renames in the history database for undo support.
 /// Uses real `MediaInfo` from scan results when available for accurate history.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn execute_renames(
     config: State<'_, ManagedConfig>,
     db: State<'_, ManagedDb>,
@@ -71,10 +71,11 @@ pub fn execute_renames(
             })
             .collect(),
     };
+    // Holding the mutex across the batch keeps rename, undo and approve mutually exclusive now that they run off the main thread.
+    let db = db.lock().map_err(|_| CommandError::StateLock)?;
     let results = renamer.execute(&plan);
 
     // Record successful renames in history — propagate errors
-    let db = db.lock().map_err(|_| CommandError::StateLock)?;
     db.record_rename_results(&results, &media_info_map)?;
 
     Ok(results)

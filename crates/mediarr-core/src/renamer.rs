@@ -129,6 +129,7 @@ impl Renamer {
     pub fn execute(&self, plan: &RenamePlan) -> Vec<RenameResult> {
         let mut results = Vec::with_capacity(plan.entries.len());
         let mut seen_dests: HashSet<PathBuf> = HashSet::new();
+        let mut ensured_dirs: HashSet<PathBuf> = HashSet::new();
 
         for entry in &plan.entries {
             if let Some(noop) = noop_result(entry) {
@@ -189,7 +190,11 @@ impl Renamer {
             // Create target directories if configured
             if self.create_directories {
                 if let Some(parent) = effective_dest.parent() {
-                    if !parent.as_os_str().is_empty() {
+                    // Each skipped mkdir saves one network round-trip (~22 ms on SMB).
+                    let already_exists = parent.as_os_str().is_empty()
+                        || entry.source_path.parent() == Some(parent)
+                        || ensured_dirs.contains(parent);
+                    if !already_exists {
                         if let Err(e) = std::fs::create_dir_all(parent) {
                             results.push(RenameResult {
                                 source_path: entry.source_path.clone(),
@@ -199,6 +204,7 @@ impl Renamer {
                             });
                             break;
                         }
+                        ensured_dirs.insert(parent.to_path_buf());
                     }
                 }
             }
@@ -537,6 +543,78 @@ mod tests {
 
         assert!(!results[0].success);
         assert_eq!(std::fs::read(&src).unwrap(), b"original bytes");
+    }
+
+    // -----------------------------------------------------------------------
+    // Directory creation short-circuit (D-05)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn execute_same_dir_rename_with_create_directories_succeeds() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("a.mkv");
+        std::fs::write(&src, b"a").unwrap();
+        let dest = dir.path().join("B.mkv");
+
+        let plan = RenamePlan {
+            entries: vec![RenamePlanEntry {
+                source_path: src.clone(),
+                dest_path: dest.clone(),
+            }],
+        };
+        let results =
+            Renamer::new(RenameOperation::Move, ConflictStrategy::Skip, true).execute(&plan);
+
+        assert!(results[0].success);
+        assert!(dest.exists());
+        assert!(!src.exists());
+        assert_eq!(dir_entries(dir.path()), vec!["B.mkv"]);
+    }
+
+    #[test]
+    fn execute_batch_into_same_new_dir_moves_all() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("new").join("Show");
+        let entries = (1..=3)
+            .map(|i| {
+                let src = dir.path().join(format!("src{i}.mkv"));
+                std::fs::write(&src, b"x").unwrap();
+                RenamePlanEntry {
+                    source_path: src,
+                    dest_path: target.join(format!("x{i}.mkv")),
+                }
+            })
+            .collect();
+        let plan = RenamePlan { entries };
+
+        let results =
+            Renamer::new(RenameOperation::Move, ConflictStrategy::Skip, true).execute(&plan);
+
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|r| r.success));
+        for i in 1..=3 {
+            assert!(target.join(format!("x{i}.mkv")).exists());
+        }
+    }
+
+    #[test]
+    fn execute_create_directories_false_same_dir_rename_succeeds() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("a.mkv");
+        std::fs::write(&src, b"a").unwrap();
+        let dest = dir.path().join("B.mkv");
+
+        let plan = RenamePlan {
+            entries: vec![RenamePlanEntry {
+                source_path: src,
+                dest_path: dest.clone(),
+            }],
+        };
+        let results =
+            Renamer::new(RenameOperation::Move, ConflictStrategy::Skip, false).execute(&plan);
+
+        assert!(results[0].success);
+        assert!(dest.exists());
     }
 
     // -----------------------------------------------------------------------

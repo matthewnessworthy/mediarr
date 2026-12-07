@@ -10,7 +10,7 @@ use crate::error::{CommandError, CommandResult};
 use crate::state::ManagedConfig;
 
 /// Scan a folder for media files and return all results at once.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_folder(
     config: State<'_, ManagedConfig>,
     path: String,
@@ -26,7 +26,7 @@ pub fn scan_folder(
 /// Each path is scanned independently via [`Scanner::scan_file`]. Non-video
 /// files and missing paths are silently skipped (an error event would be
 /// overkill for drag-and-drop where the user may drop mixed content).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_files(
     config: State<'_, ManagedConfig>,
     paths: Vec<String>,
@@ -59,7 +59,7 @@ pub enum ScanEvent {
 }
 
 /// Scan a folder for media files, streaming results back via a channel.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_folder_streaming(
     config: State<'_, ManagedConfig>,
     path: String,
