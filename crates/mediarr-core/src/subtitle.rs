@@ -27,6 +27,34 @@ const TYPE_INDICATORS: &[(&str, SubtitleType)] = &[
     ("commentary", SubtitleType::Commentary),
 ];
 
+/// Language code used when a subtitle's language cannot be determined.
+const UNDETERMINED: &str = "und";
+
+/// ISO 639-2 (bibliographic, terminology) pairs that differ. For every other
+/// language the ISO 639-2/B code equals isolang's `to_639_3()`.
+const BIBLIOGRAPHIC_CODES: &[(&str, &str)] = &[
+    ("alb", "sqi"),
+    ("arm", "hye"),
+    ("baq", "eus"),
+    ("bur", "mya"),
+    ("chi", "zho"),
+    ("cze", "ces"),
+    ("dut", "nld"),
+    ("fre", "fra"),
+    ("geo", "kat"),
+    ("ger", "deu"),
+    ("gre", "ell"),
+    ("ice", "isl"),
+    ("mac", "mkd"),
+    ("mao", "mri"),
+    ("may", "msa"),
+    ("per", "fas"),
+    ("rum", "ron"),
+    ("slo", "slk"),
+    ("tib", "bod"),
+    ("wel", "cym"),
+];
+
 /// Intermediate representation before enrichment with language/type/path.
 struct RawSubtitle {
     /// Path to the discovered subtitle file.
@@ -93,15 +121,24 @@ impl SubtitleDiscovery {
             raw.extend(self.discover_vobsub(video_path));
         }
 
+        let video_stem = video_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+
         raw.into_iter()
-            .map(|r| self.enrich(r, video_proposed_stem, video_output_dir))
+            .map(|r| self.enrich(r, video_stem, video_proposed_stem, video_output_dir))
             .collect()
     }
 
     /// Enrich a raw subtitle with language, type, and proposed path.
+    ///
+    /// `video_stem` is the video's original file stem, used to isolate the
+    /// subtitle filename's tail for language detection.
     fn enrich(
         &self,
         raw: RawSubtitle,
+        video_stem: &str,
         video_proposed_stem: &str,
         video_output_dir: &Path,
     ) -> SubtitleMatch {
@@ -111,17 +148,10 @@ impl SubtitleDiscovery {
             .and_then(|n| n.to_str())
             .unwrap_or("");
 
-        // Determine parent folder name for language detection
-        let parent_folder = raw
-            .source_path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str());
-
-        // Use pre-detected language (from folder discovery) or detect from filename/folder
+        // Use pre-detected language (from folder discovery) or detect from the filename tail
         let language = raw
             .pre_language
-            .unwrap_or_else(|| detect_language(filename, parent_folder));
+            .unwrap_or_else(|| detect_language(filename, video_stem));
 
         let subtitle_type = detect_subtitle_type(filename);
 
@@ -388,103 +418,70 @@ fn list_subtitle_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Detect language from a filename and optional parent folder name.
+/// Convert a language to its ISO 639-2/B code.
+fn to_639_2b(lang: isolang::Language) -> String {
+    let t = lang.to_639_3();
+    BIBLIOGRAPHIC_CODES
+        .iter()
+        .find(|(_, term)| *term == t)
+        .map_or(t, |(bib, _)| bib)
+        .to_string()
+}
+
+/// Match a single alphabetic token as a language and return its ISO 639-2/B code.
 ///
-/// Priority: filename suffix (ISO 639-1, then 639-3), parent folder name,
-/// fallback to "und".
-fn detect_language(filename: &str, parent_folder: Option<&str>) -> String {
-    // Strip extension to get segments
-    let name_without_ext = if let Some(dot_pos) = filename.rfind('.') {
-        &filename[..dot_pos]
-    } else {
-        filename
-    };
+/// Accepts a 2-letter ISO 639-1 code, a 3-letter ISO 639-2/B or 639-3 code, or
+/// an English language name. 3-letter codes and names only match languages that
+/// also have an ISO 639-1 code, which rejects words such as "the", "and", "day".
+fn match_language_token(token: &str) -> Option<String> {
+    let lower = token.to_lowercase();
+    let lang = match lower.len() {
+        2 => isolang::Language::from_639_1(&lower),
+        3 => {
+            let term = BIBLIOGRAPHIC_CODES
+                .iter()
+                .find(|(bib, _)| *bib == lower)
+                .map_or(lower.as_str(), |(_, term)| term);
+            isolang::Language::from_639_3(term).filter(|l| l.to_639_1().is_some())
+        }
+        _ => isolang::Language::from_name_lowercase(&lower).filter(|l| l.to_639_1().is_some()),
+    }?;
+    Some(to_639_2b(lang))
+}
 
-    // Split on dots and check each segment as a language code
-    let segments: Vec<&str> = name_without_ext.split('.').collect();
+/// Detect a subtitle's language from the tail of its filename.
+///
+/// If the subtitle name starts with `video_stem` only the remainder is
+/// examined. Dot-segments are walked from the end, skipping empty segments,
+/// segments without letters, and type indicators (`forced`, `sdh`, ...). The
+/// first remaining segment is the only candidate. Returns an ISO 639-2/B code,
+/// or "und" when undetermined.
+fn detect_language(filename: &str, video_stem: &str) -> String {
+    let name = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
+    let tail = name.strip_prefix(video_stem).unwrap_or(name);
 
-    // Try each segment (skip the first one which is typically the title stem)
-    for segment in segments.iter().skip(1) {
+    let candidate = tail.split('.').rev().find(|segment| {
         let lower = segment.to_lowercase();
+        segment.chars().any(char::is_alphabetic)
+            && !TYPE_INDICATORS
+                .iter()
+                .any(|(ind, _)| ind.split('.').any(|word| word == lower))
+    });
 
-        // Skip known type indicators
-        if TYPE_INDICATORS.iter().any(|(ind, _)| *ind == lower) {
-            continue;
-        }
-
-        // Try as ISO 639-1 (2-letter code)
-        if let Some(lang) = isolang::Language::from_639_1(&lower) {
-            if let Some(code) = lang.to_639_1() {
-                return code.to_string();
-            }
-        }
-
-        // Try as ISO 639-3 (3-letter code)
-        if let Some(lang) = isolang::Language::from_639_3(&lower) {
-            if let Some(code) = lang.to_639_1() {
-                return code.to_string();
-            }
-            return lang.to_639_3().to_string();
-        }
-    }
-
-    // Try parent folder name
-    if let Some(folder) = parent_folder {
-        if let Some(lang) = detect_language_from_string(folder) {
-            return lang;
-        }
-    }
-
-    // Fallback: undetermined
-    "und".to_string()
+    candidate
+        .and_then(detect_language_from_string)
+        .unwrap_or_else(|| UNDETERMINED.to_string())
 }
 
 /// Try to detect a language from an arbitrary string (folder name, etc.).
 ///
-/// Splits on non-alphabetic characters and tries each alphabetic segment as
-/// ISO 639-1/639-3 code, then as English language name (case-insensitive).
-/// Returns the ISO 639-1 code if available, otherwise 639-3.
+/// Splits on non-alphabetic characters and returns the ISO 639-2/B code of the
+/// first token, left to right, that matches a language (see
+/// [`match_language_token`]).
 fn detect_language_from_string(s: &str) -> Option<String> {
-    // Split on non-alphabetic characters to get segments
-    let segments: Vec<&str> = s
-        .split(|c: char| !c.is_alphabetic())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    for segment in &segments {
-        let lower = segment.to_lowercase();
-
-        // Try as ISO 639-1 (2-letter code)
-        if lower.len() == 2 {
-            if let Some(lang) = isolang::Language::from_639_1(&lower) {
-                if let Some(code) = lang.to_639_1() {
-                    return Some(code.to_string());
-                }
-            }
-        }
-
-        // Try as ISO 639-3 (3-letter code)
-        if lower.len() == 3 {
-            if let Some(lang) = isolang::Language::from_639_3(&lower) {
-                if let Some(code) = lang.to_639_1() {
-                    return Some(code.to_string());
-                }
-                return Some(lang.to_639_3().to_string());
-            }
-        }
-
-        // Try as English language name (case-insensitive)
-        // isolang::Language::from_name expects exact case ("English")
-        // Try lowercase first (from_name_lowercase feature)
-        if let Some(lang) = isolang::Language::from_name_lowercase(&lower) {
-            if let Some(code) = lang.to_639_1() {
-                return Some(code.to_string());
-            }
-            return Some(lang.to_639_3().to_string());
-        }
-    }
-
-    None
+    s.split(|c: char| !c.is_alphabetic())
+        .filter(|t| !t.is_empty())
+        .find_map(match_language_token)
 }
 
 /// Detect subtitle type from filename indicators.
@@ -515,8 +512,8 @@ fn detect_subtitle_type(filename: &str) -> Option<SubtitleType> {
 
 /// Generate a proposed subtitle path from video output directory, stem, language, type, and extension.
 ///
-/// Format: `{video_output_dir}/{video_proposed_stem}.{lang}.{type}.{ext}` when type is present,
-/// or `{video_output_dir}/{video_proposed_stem}.{lang}.{ext}` when no type.
+/// Format: `{video_output_dir}/{video_proposed_stem}.{lang}[.{type}].{ext}`, where
+/// `lang` is the ISO 639-2/B code. The language segment is omitted when it is "und".
 /// Collapses adjacent dots to prevent ".." in output.
 /// An empty `video_output_dir` produces a bare filename (no leading separator).
 fn generate_proposed_path(
@@ -526,7 +523,11 @@ fn generate_proposed_path(
     sub_type: Option<&SubtitleType>,
     extension: &str,
 ) -> PathBuf {
-    let mut name = format!("{}.{}", video_proposed_stem, language);
+    let mut name = video_proposed_stem.to_string();
+    if language != UNDETERMINED {
+        name.push('.');
+        name.push_str(language);
+    }
 
     if let Some(st) = sub_type {
         name.push('.');
@@ -581,7 +582,7 @@ mod tests {
             .filter(|s| s.discovery_method == DiscoveryMethod::Sidecar)
             .collect();
         assert!(!sidecar.is_empty(), "should find sidecar subtitle");
-        assert_eq!(sidecar[0].language, "en");
+        assert_eq!(sidecar[0].language, "eng");
     }
 
     #[test]
@@ -605,6 +606,7 @@ mod tests {
             !sidecar.is_empty(),
             "should find sidecar subtitle without lang"
         );
+        assert_eq!(sidecar[0].proposed_path, PathBuf::from("Movie.srt"));
         assert_eq!(sidecar[0].language, "und");
     }
 
@@ -679,7 +681,7 @@ mod tests {
             !nested.is_empty(),
             "should find subtitle in English/ folder"
         );
-        assert_eq!(nested[0].language, "en");
+        assert_eq!(nested[0].language, "eng");
     }
 
     #[test]
@@ -698,7 +700,7 @@ mod tests {
             .filter(|s| s.discovery_method == DiscoveryMethod::NestedLanguage)
             .collect();
         assert!(!nested.is_empty(), "should find subtitle in en/ folder");
-        assert_eq!(nested[0].language, "en");
+        assert_eq!(nested[0].language, "eng");
     }
 
     // -----------------------------------------------------------------------
@@ -775,46 +777,94 @@ mod tests {
 
     #[test]
     fn language_from_639_1_suffix() {
-        let lang = detect_language("Movie.en.srt", None);
-        assert_eq!(lang, "en");
+        assert_eq!(detect_language("Movie.2020.en.srt", "Movie.2020"), "eng");
     }
 
     #[test]
-    fn language_from_639_3_suffix() {
-        // "eng" is ISO 639-3 for English
-        let lang = detect_language("Movie.eng.srt", None);
-        assert_eq!(lang, "en");
+    fn language_from_639_2_suffix() {
+        assert_eq!(detect_language("Movie.2020.eng.srt", "Movie.2020"), "eng");
     }
 
     #[test]
-    fn language_from_folder_name() {
-        let lang = detect_language("Movie.srt", Some("English"));
-        assert_eq!(lang, "en");
+    fn language_before_type_indicator() {
+        assert_eq!(
+            detect_language("Movie.2020.eng.forced.srt", "Movie.2020"),
+            "eng"
+        );
+        assert_eq!(
+            detect_language("Movie.en.hearing.impaired.srt", "Movie"),
+            "eng"
+        );
     }
 
     #[test]
-    fn language_from_lowercase_folder() {
-        let lang = detect_language("Movie.srt", Some("english"));
-        assert_eq!(lang, "en");
+    fn language_maps_to_bibliographic_codes() {
+        for (code, want) in [
+            ("fr", "fre"),
+            ("fra", "fre"),
+            ("fre", "fre"),
+            ("French", "fre"),
+            ("de", "ger"),
+            ("deu", "ger"),
+            ("ger", "ger"),
+            ("zh", "chi"),
+            ("zho", "chi"),
+            ("chi", "chi"),
+            ("ja", "jpn"),
+            ("jpn", "jpn"),
+            ("pt-BR", "por"),
+        ] {
+            let filename = format!("Movie.2020.{code}.srt");
+            assert_eq!(detect_language(&filename, "Movie.2020"), want, "{code}");
+        }
     }
 
     #[test]
-    fn language_from_uppercase_folder() {
-        let lang = detect_language("Movie.srt", Some("ENGLISH"));
-        assert_eq!(lang, "en");
+    fn language_skips_numeric_segment() {
+        assert_eq!(detect_language("Movie.eng.2.srt", "Movie"), "eng");
+    }
+
+    #[test]
+    fn language_from_non_prefixed_name_tokenized() {
+        assert_eq!(detect_language("2_English.srt", "Movie"), "eng");
+    }
+
+    #[test]
+    fn language_rejects_title_words() {
+        for stem in [
+            "Way.Of.The.Warrior.Kid.2026.1080p.WEBRip.x264.AAC5.1-[YTS.GG - YTS.BZ]",
+            "Sense.And.Sensibility.2026.1080p.WEBRip.x264.AAC5.1-[YTS.GG - YTS.BZ]",
+        ] {
+            assert_eq!(detect_language(&format!("{stem}.srt"), stem), "und");
+        }
+        for word in ["the", "and", "any", "kid"] {
+            let filename = format!("Movie.{word}.srt");
+            assert_eq!(detect_language(&filename, "Movie"), "und", "{word}");
+        }
     }
 
     #[test]
     fn language_fallback_to_und() {
-        let lang = detect_language("Movie.srt", None);
-        assert_eq!(lang, "und");
+        assert_eq!(detect_language("Movie.srt", "Movie"), "und");
+    }
+
+    #[test]
+    fn language_from_string_case_insensitive_names() {
+        for s in ["English", "english", "ENGLISH"] {
+            assert_eq!(detect_language_from_string(s), Some("eng".to_string()));
+        }
+    }
+
+    #[test]
+    fn language_from_string_rejects_non_language_words() {
+        assert_eq!(detect_language_from_string("Behind The Scenes"), None);
     }
 
     #[test]
     fn language_from_string_strips_non_alpha() {
         // "Subtitles-English" should try segments, find "English"
         let result = detect_language_from_string("Subtitles-English");
-        assert_eq!(result, Some("en".to_string()));
+        assert_eq!(result, Some("eng".to_string()));
     }
 
     // -----------------------------------------------------------------------
@@ -857,8 +907,8 @@ mod tests {
 
     #[test]
     fn path_without_type() {
-        let path = generate_proposed_path(Path::new(""), "Movie", "en", None, "srt");
-        assert_eq!(path, PathBuf::from("Movie.en.srt"));
+        let path = generate_proposed_path(Path::new(""), "Movie", "eng", None, "srt");
+        assert_eq!(path, PathBuf::from("Movie.eng.srt"));
     }
 
     #[test]
@@ -866,24 +916,24 @@ mod tests {
         let path = generate_proposed_path(
             Path::new(""),
             "Movie",
-            "en",
+            "eng",
             Some(&SubtitleType::Forced),
             "srt",
         );
-        assert_eq!(path, PathBuf::from("Movie.en.forced.srt"));
+        assert_eq!(path, PathBuf::from("Movie.eng.forced.srt"));
     }
 
     #[test]
-    fn path_uses_iso_639_1_code() {
-        let path = generate_proposed_path(Path::new(""), "Movie", "en", None, "srt");
+    fn path_uses_iso_639_2b_code() {
+        let path = generate_proposed_path(Path::new(""), "Movie", "eng", None, "srt");
         // Should use 2-letter code
-        assert!(path.to_str().unwrap().contains(".en."));
+        assert!(path.to_str().unwrap().contains(".eng."));
     }
 
     #[test]
     fn path_collapses_empty_type_dots() {
         // Simulate a case where type would be empty string
-        let result = generate_proposed_path(Path::new(""), "Movie", "en", None, "srt");
+        let result = generate_proposed_path(Path::new(""), "Movie", "eng", None, "srt");
         let s = result.to_str().unwrap();
         assert!(!s.contains(".."), "should not have double dots");
     }
@@ -918,42 +968,26 @@ mod tests {
     #[test]
     fn language_from_string_iso_639_1_code() {
         let result = detect_language_from_string("en");
-        assert_eq!(result, Some("en".to_string()));
+        assert_eq!(result, Some("eng".to_string()));
     }
 
     #[test]
     fn language_from_string_iso_639_3_code() {
         let result = detect_language_from_string("eng");
-        assert_eq!(result, Some("en".to_string()));
+        assert_eq!(result, Some("eng".to_string()));
     }
 
     #[test]
     fn language_from_string_full_name() {
         let result = detect_language_from_string("Japanese");
-        assert_eq!(result, Some("ja".to_string()));
+        assert_eq!(result, Some("jpn".to_string()));
     }
 
     #[test]
     fn language_skips_type_indicators_in_filename() {
         // "forced" and "sdh" should not be treated as language codes
-        let lang = detect_language("Movie.forced.srt", None);
-        assert_eq!(lang, "und");
-        let lang = detect_language("Movie.sdh.srt", None);
-        assert_eq!(lang, "und");
-    }
-
-    #[test]
-    fn language_prefers_iso_639_1_over_639_3() {
-        // "eng" is ISO 639-3 for English, should return "en" (639-1)
-        let lang = detect_language("Movie.eng.srt", None);
-        assert_eq!(lang, "en");
-    }
-
-    #[test]
-    fn language_iso_639_3_without_639_1_returns_639_3() {
-        // "jpn" is ISO 639-3 for Japanese which has a 639-1 code "ja"
-        let lang = detect_language("Movie.jpn.srt", None);
-        assert_eq!(lang, "ja");
+        assert_eq!(detect_language("Movie.forced.srt", "Movie"), "und");
+        assert_eq!(detect_language("Movie.sdh.srt", "Movie"), "und");
     }
 
     // -----------------------------------------------------------------------
@@ -989,9 +1023,17 @@ mod tests {
     }
 
     #[test]
-    fn path_with_und_language() {
+    fn path_with_und_language_omits_segment() {
         let path = generate_proposed_path(Path::new(""), "Movie", "und", None, "srt");
-        assert_eq!(path, PathBuf::from("Movie.und.srt"));
+        assert_eq!(path, PathBuf::from("Movie.srt"));
+        let path = generate_proposed_path(
+            Path::new(""),
+            "Movie",
+            "und",
+            Some(&SubtitleType::Forced),
+            "srt",
+        );
+        assert_eq!(path, PathBuf::from("Movie.forced.srt"));
     }
 
     #[test]
@@ -999,11 +1041,11 @@ mod tests {
         let path = generate_proposed_path(
             Path::new(""),
             "Movie",
-            "en",
+            "eng",
             Some(&SubtitleType::Commentary),
             "srt",
         );
-        assert_eq!(path, PathBuf::from("Movie.en.commentary.srt"));
+        assert_eq!(path, PathBuf::from("Movie.eng.commentary.srt"));
     }
 
     // -----------------------------------------------------------------------
@@ -1089,18 +1131,18 @@ mod tests {
     #[test]
     fn path_includes_video_output_dir() {
         let output_dir = Path::new("Movies/Title (2024)");
-        let path = generate_proposed_path(output_dir, "Title (2024)", "en", None, "srt");
+        let path = generate_proposed_path(output_dir, "Title (2024)", "eng", None, "srt");
         assert_eq!(
             path,
-            PathBuf::from("Movies/Title (2024)/Title (2024).en.srt")
+            PathBuf::from("Movies/Title (2024)/Title (2024).eng.srt")
         );
         assert_eq!(path.parent().unwrap(), output_dir);
     }
 
     #[test]
     fn path_empty_output_dir_produces_bare_filename() {
-        let path = generate_proposed_path(Path::new(""), "Movie", "en", None, "srt");
-        assert_eq!(path, PathBuf::from("Movie.en.srt"));
+        let path = generate_proposed_path(Path::new(""), "Movie", "eng", None, "srt");
+        assert_eq!(path, PathBuf::from("Movie.eng.srt"));
     }
 
     #[test]
@@ -1109,18 +1151,18 @@ mod tests {
         let path = generate_proposed_path(
             output_dir,
             "Show S01E01",
-            "en",
+            "eng",
             Some(&SubtitleType::Forced),
             "srt",
         );
-        assert_eq!(path, PathBuf::from("output/TV/Show S01E01.en.forced.srt"));
+        assert_eq!(path, PathBuf::from("output/TV/Show S01E01.eng.forced.srt"));
     }
 
     #[test]
     fn path_special_chars_in_stem_with_output_dir() {
         let output_dir = Path::new("output");
-        let path = generate_proposed_path(output_dir, "Movie [2024] (1080p)", "en", None, "srt");
-        assert_eq!(path, PathBuf::from("output/Movie [2024] (1080p).en.srt"));
+        let path = generate_proposed_path(output_dir, "Movie [2024] (1080p)", "eng", None, "srt");
+        assert_eq!(path, PathBuf::from("output/Movie [2024] (1080p).eng.srt"));
     }
 
     #[test]
@@ -1137,5 +1179,43 @@ mod tests {
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].proposed_path.parent().unwrap(), output_dir);
+    }
+
+    #[test]
+    fn sidecar_in_language_like_folder_stays_und() {
+        // No folder fallback: "No" must not be read as Norwegian.
+        let dir = TempDir::new().unwrap();
+        let media_dir = dir.path().join("No Time To Die (2021)");
+        touch(&media_dir.join("Movie.mkv"));
+        touch(&media_dir.join("Movie.srt"));
+
+        let results = discovery_all_enabled().discover_for_video(
+            &media_dir.join("Movie.mkv"),
+            "Movie",
+            Path::new(""),
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].language, "und");
+    }
+
+    #[test]
+    fn same_stem_sidecar_gets_no_language_segment() {
+        let stem = "Way.Of.The.Warrior.Kid.2026.1080p.WEBRip.x264.AAC5.1-[YTS.GG - YTS.BZ]";
+        let dir = TempDir::new().unwrap();
+        let media_dir = dir.path().join("media");
+        touch(&media_dir.join(format!("{stem}.mp4")));
+        touch(&media_dir.join(format!("{stem}.srt")));
+
+        let out = Path::new("out");
+        let results = discovery_all_enabled().discover_for_video(
+            &media_dir.join(format!("{stem}.mp4")),
+            "Way Of The Warrior Kid (2026)",
+            out,
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].proposed_path,
+            out.join("Way Of The Warrior Kid (2026).srt")
+        );
     }
 }

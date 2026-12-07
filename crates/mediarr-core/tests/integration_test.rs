@@ -339,8 +339,8 @@ fn test_subtitle_discover_plan_rename_pipeline() {
         "Should discover at least 1 subtitle, found none"
     );
     assert_eq!(
-        result.subtitles[0].language, "en",
-        "Subtitle language should be 'en'"
+        result.subtitles[0].language, "eng",
+        "Subtitle language should be 'eng'"
     );
 
     // Verify subtitle proposed_path uses the video's output directory (R001 regression)
@@ -410,8 +410,8 @@ fn test_subtitle_discover_plan_rename_pipeline() {
     // Verify subtitle filename contains language code
     let sub_filename = sub_proposed.file_name().unwrap().to_str().unwrap();
     assert!(
-        sub_filename.contains(".en."),
-        "Subtitle filename should contain '.en.', got: {}",
+        sub_filename.contains(".eng."),
+        "Subtitle filename should contain '.eng.', got: {}",
         sub_filename
     );
     assert!(

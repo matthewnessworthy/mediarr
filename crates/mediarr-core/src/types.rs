@@ -148,7 +148,8 @@ pub struct SubtitleMatch {
     pub source_path: PathBuf,
     /// Proposed destination path (derived from parent video's output name).
     pub proposed_path: PathBuf,
-    /// ISO 639 language code (e.g. "en", "und" if undetected).
+    /// ISO 639-2/B three-letter code (e.g. "eng", "fre"); "und" if undetermined,
+    /// in which case the proposed filename carries no language segment.
     pub language: String,
     /// Subtitle type indicator (forced, sdh, etc.), if detected.
     pub subtitle_type: Option<SubtitleType>,
