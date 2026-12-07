@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "mediarr-cli"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "mediarr-core"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "mediarr-tauri"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "chrono",
