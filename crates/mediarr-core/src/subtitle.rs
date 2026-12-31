@@ -3,13 +3,17 @@
 //! Subtitles are dependents of video files. This module discovers them using
 //! four strategies (sidecar, subfolder, nested language folder, VobSub pairs),
 //! detects language and type, and generates output paths following the video's
-//! renamed path with language/type suffixes.
+//! renamed path with language/type suffixes. The subfolder strategy also covers
+//! folders named after the video; its finds are filtered by preferred language.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use tracing::debug;
 
+use crate::fs_util::is_video_file;
+use crate::parser::parse_filename;
 use crate::types::{DiscoveryMethod, DiscoveryToggles, SubtitleMatch, SubtitleType};
 
 /// Known subtitle file extensions.
@@ -81,8 +85,9 @@ impl SubtitleDiscovery {
     /// Create a new subtitle discovery instance.
     ///
     /// `toggles` controls which discovery methods are active.
-    /// `preferred_languages` is a list of ISO 639-1 language codes
-    /// in priority order.
+    /// `preferred_languages` lists the languages taken from subtitle folders,
+    /// as ISO 639 codes or English names. Empty means all languages. Subtitles
+    /// found by the other methods are not filtered.
     pub fn new(toggles: DiscoveryToggles, preferred_languages: Vec<String>) -> Self {
         Self {
             toggles,
@@ -126,9 +131,65 @@ impl SubtitleDiscovery {
             .and_then(|s| s.to_str())
             .unwrap_or("");
 
-        raw.into_iter()
+        let matches = raw
+            .into_iter()
             .map(|r| self.enrich(r, video_stem, video_proposed_stem, video_output_dir))
-            .collect()
+            .collect();
+        self.select(matches)
+    }
+
+    /// Keep every match from the other methods and add the folder finds worth
+    /// taking: preferred languages, no commentary, SDH/HI only when that
+    /// language has no plain subtitle, undetermined only when nothing else was
+    /// selected, and never two subtitles for one target.
+    fn select(&self, matches: Vec<SubtitleMatch>) -> Vec<SubtitleMatch> {
+        let plain_languages: HashSet<String> = matches
+            .iter()
+            .filter(|m| m.subtitle_type.is_none())
+            .map(|m| m.language.clone())
+            .collect();
+        let preferred: Vec<String> = self
+            .preferred_languages
+            .iter()
+            .filter_map(|l| detect_language_from_string(l))
+            .collect();
+
+        let total = matches.len();
+        let (finds, mut selected): (Vec<_>, Vec<_>) = matches
+            .into_iter()
+            .partition(|m| m.discovery_method == DiscoveryMethod::SubsSubfolder);
+        let (undetermined, known): (Vec<_>, Vec<_>) = finds
+            .into_iter()
+            .filter(|m| match m.subtitle_type {
+                Some(SubtitleType::Commentary) => false,
+                Some(SubtitleType::Sdh | SubtitleType::Hi) => {
+                    !plain_languages.contains(&m.language)
+                }
+                _ => true,
+            })
+            .partition(|m| m.language == UNDETERMINED);
+
+        for find in known {
+            // Test the configured list: only unknown values must not mean "all".
+            let wanted = self.preferred_languages.is_empty() || preferred.contains(&find.language);
+            if wanted && !selected.iter().any(|m| clashes(m, &find)) {
+                selected.push(find);
+            }
+        }
+        // Decided once for the group, so an undetermined .idx keeps its .sub.
+        if selected.is_empty() {
+            for find in undetermined {
+                if !selected.iter().any(|m| clashes(m, &find)) {
+                    selected.push(find);
+                }
+            }
+        }
+
+        debug!(
+            left_in_place = total - selected.len(),
+            "selected folder subtitles"
+        );
+        selected
     }
 
     /// Enrich a raw subtitle with language, type, and proposed path.
@@ -227,7 +288,11 @@ impl SubtitleDiscovery {
             .collect()
     }
 
-    /// Discover subtitles in standard subfolder names (Subs/, Subtitles/, Sub/).
+    /// Discover subtitles in a folder named after the video, beside it or inside
+    /// Subs/, Subtitles/ or Sub/, and loose files in those Subs folders.
+    ///
+    /// A loose file not named after the video is taken only when the video is
+    /// the only one in its directory and the file names no other episode.
     fn discover_subfolder(&self, video_path: &Path) -> Vec<RawSubtitle> {
         let video_dir = match video_path.parent() {
             Some(d) => d,
@@ -240,46 +305,54 @@ impl SubtitleDiscovery {
 
         debug!(video_stem, dir = %video_dir.display(), "scanning subfolder subtitles");
 
-        let mut results = Vec::new();
+        let mut paths = list_subtitle_files(&video_dir.join(video_stem));
 
-        // Read the video's parent directory to find matching subfolder names
         let entries = match fs::read_dir(video_dir) {
             Ok(e) => e,
-            Err(_) => return results,
+            Err(_) => return Vec::new(),
         };
 
+        let mut video_count = 0;
+        let mut subs_dirs = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_dir() {
-                continue;
-            }
-            let dir_name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n,
-                None => continue,
-            };
-
-            // Case-insensitive check against standard subfolder names
-            let dir_name_lower = dir_name.to_lowercase();
-            if !SUBS_FOLDER_NAMES.contains(&dir_name_lower.as_str()) {
-                continue;
-            }
-
-            // Search this subfolder for subtitle files matching the video stem
-            for sub_path in list_subtitle_files(&path) {
-                let fname = sub_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if fname.starts_with(video_stem)
-                    && fname.as_bytes().get(video_stem.len()) == Some(&b'.')
-                {
-                    results.push(RawSubtitle {
-                        source_path: sub_path,
-                        discovery_method: DiscoveryMethod::SubsSubfolder,
-                        pre_language: None,
-                    });
+                if is_video_file(&path) {
+                    video_count += 1;
                 }
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().to_lowercase();
+            if SUBS_FOLDER_NAMES.contains(&dir_name.as_str()) {
+                subs_dirs.push(path);
             }
         }
 
-        results
+        let video_name = video_path.file_name().and_then(|n| n.to_str());
+        for subs_dir in subs_dirs {
+            paths.extend(list_subtitle_files(&subs_dir.join(video_stem)));
+            paths.extend(list_subtitle_files(&subs_dir).into_iter().filter(|path| {
+                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let named_after_video = fname.starts_with(video_stem)
+                    && fname.as_bytes().get(video_stem.len()) == Some(&b'.');
+                named_after_video
+                    || (video_count == 1
+                        && episode_in_name(fname)
+                            .is_none_or(|e| Some(e) == video_name.and_then(episode_in_name)))
+            }));
+        }
+
+        // read_dir order is arbitrary, and the first of two clashing files wins.
+        paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
+
+        paths
+            .into_iter()
+            .map(|source_path| RawSubtitle {
+                source_path,
+                discovery_method: DiscoveryMethod::SubsSubfolder,
+                pre_language: None,
+            })
+            .collect()
     }
 
     /// Discover subtitles in language-named subdirectories.
@@ -312,9 +385,10 @@ impl SubtitleDiscovery {
                 None => continue,
             };
 
-            // Skip standard subs folders -- those are handled by discover_subfolder
+            // Skip standard subs folders and the folder named after the video --
+            // those are handled by discover_subfolder
             let dir_lower = dir_name.to_lowercase();
-            if SUBS_FOLDER_NAMES.contains(&dir_lower.as_str()) {
+            if SUBS_FOLDER_NAMES.contains(&dir_lower.as_str()) || dir_name == video_stem {
                 continue;
             }
 
@@ -394,7 +468,35 @@ impl SubtitleDiscovery {
     }
 }
 
+/// Whether two subtitles of one video must not both be renamed: they share a
+/// target (ignoring case), or they would combine an `.idx` and a `.sub` from
+/// different sources.
+fn clashes(a: &SubtitleMatch, b: &SubtitleMatch) -> bool {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    let is_vobsub = |m: &SubtitleMatch| {
+        m.source_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("idx") || e.eq_ignore_ascii_case("sub"))
+    };
+
+    lower(&a.proposed_path) == lower(&b.proposed_path)
+        || (is_vobsub(a)
+            && is_vobsub(b)
+            && lower(&a.proposed_path.with_extension(""))
+                == lower(&b.proposed_path.with_extension(""))
+            && a.source_path.with_extension("") != b.source_path.with_extension(""))
+}
+
+/// Season and episodes named in a file name, or `None` without a season.
+fn episode_in_name(filename: &str) -> Option<(u16, Vec<u16>)> {
+    // Parsing fails without a title, so give names like "S01E04.eng.srt" one.
+    let info = parse_filename(&format!("Title.{filename}")).ok()?;
+    Some((info.season?, info.episodes))
+}
+
 /// List all files with subtitle extensions in a directory (non-recursive).
+///
+/// Skips `._` files, which macOS writes next to real ones on network shares.
 fn list_subtitle_files(dir: &Path) -> Vec<PathBuf> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
@@ -405,7 +507,7 @@ fn list_subtitle_files(dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || entry.file_name().to_string_lossy().starts_with("._") {
                 return None;
             }
             let ext = path.extension()?.to_str()?.to_lowercase();
@@ -1250,5 +1352,235 @@ mod tests {
             results[0].proposed_path,
             out.join("Way Of The Warrior Kid (2026).srt")
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Folder finds: video-named folders, loose files, selection
+    // -----------------------------------------------------------------------
+
+    /// Helper: create `files` in a fresh directory, discover for `video` with
+    /// proposed stem "Out", and return sorted (source file name, proposed path).
+    fn found(disc: &SubtitleDiscovery, video: &str, files: &[&str]) -> Vec<(String, String)> {
+        let dir = TempDir::new().unwrap();
+        let media_dir = dir.path().join("media");
+        touch(&media_dir.join(video));
+        for file in files {
+            touch(&media_dir.join(file));
+        }
+        let mut pairs: Vec<_> = disc
+            .discover_for_video(&media_dir.join(video), "Out", Path::new(""))
+            .into_iter()
+            .map(|m| {
+                (
+                    m.source_path
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_string(),
+                    m.proposed_path.to_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    /// Helper: owned (source file name, proposed path) pairs.
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    fn discovery_preferring(languages: &[&str]) -> SubtitleDiscovery {
+        SubtitleDiscovery::new(
+            DiscoveryToggles::default(),
+            languages.iter().map(|l| l.to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn video_named_folder_layouts() {
+        let disc = discovery_all_enabled();
+        assert_eq!(
+            found(&disc, "V.mkv", &["V/2_eng,English [CC][SDH].srt"]),
+            pairs(&[("2_eng,English [CC][SDH].srt", "Out.eng.sdh.srt")])
+        );
+        assert_eq!(
+            found(&disc, "V.mkv", &["V/2_eng.srt", "V/3_eng,SDH.srt"]),
+            pairs(&[("2_eng.srt", "Out.eng.srt")])
+        );
+        assert_eq!(
+            found(
+                &disc,
+                "V.mkv",
+                &["Subs/V/2_eng.srt", "Subs/V/3_eng,SDH.srt"]
+            ),
+            pairs(&[("2_eng.srt", "Out.eng.srt")])
+        );
+    }
+
+    #[test]
+    fn folder_forced_kept_commentary_dropped() {
+        assert_eq!(
+            found(
+                &discovery_all_enabled(),
+                "V.mkv",
+                &[
+                    "V/2_eng.srt",
+                    "V/3_eng,Forced.srt",
+                    "V/4_eng,Commentary.srt"
+                ]
+            ),
+            pairs(&[
+                ("2_eng.srt", "Out.eng.srt"),
+                ("3_eng,Forced.srt", "Out.eng.forced.srt")
+            ])
+        );
+    }
+
+    #[test]
+    fn folder_non_preferred_language_dropped() {
+        assert_eq!(
+            found(
+                &discovery_all_enabled(),
+                "V.mkv",
+                &["V/2_eng.srt", "V/3_fre.srt", "V.fr.srt"]
+            ),
+            pairs(&[("2_eng.srt", "Out.eng.srt"), ("V.fr.srt", "Out.fre.srt")])
+        );
+    }
+
+    #[test]
+    fn folder_empty_preferred_list_keeps_all_languages() {
+        assert_eq!(
+            found(
+                &discovery_preferring(&[]),
+                "V.mkv",
+                &["V/2_eng.srt", "V/3_fre.srt"]
+            ),
+            pairs(&[("2_eng.srt", "Out.eng.srt"), ("3_fre.srt", "Out.fre.srt")])
+        );
+    }
+
+    #[test]
+    fn folder_preferred_language_forms() {
+        for form in ["en", "eng", "English"] {
+            assert_eq!(
+                found(&discovery_preferring(&[form]), "V.mkv", &["V/2_eng.srt"]),
+                pairs(&[("2_eng.srt", "Out.eng.srt")]),
+                "{form}"
+            );
+        }
+        assert_eq!(
+            found(&discovery_preferring(&["xx"]), "V.mkv", &["V/2_eng.srt"]),
+            pairs(&[])
+        );
+    }
+
+    #[test]
+    fn folder_undetermined_only_as_last_resort() {
+        let disc = discovery_all_enabled();
+        assert_eq!(
+            found(&disc, "V.mkv", &["V/2.srt"]),
+            pairs(&[("2.srt", "Out.srt")])
+        );
+        assert_eq!(
+            found(&disc, "V.mkv", &["V/2.srt", "V/3_eng.srt"]),
+            pairs(&[("3_eng.srt", "Out.eng.srt")])
+        );
+    }
+
+    #[test]
+    fn loose_subs_file_needs_sole_video() {
+        let disc = discovery_all_enabled();
+        assert_eq!(
+            found(&disc, "V.mkv", &["Subs/2_English.srt"]),
+            pairs(&[("2_English.srt", "Out.eng.srt")])
+        );
+        assert_eq!(
+            found(&disc, "V.mkv", &["W.mp4", "Subs/2_English.srt"]),
+            pairs(&[])
+        );
+    }
+
+    #[test]
+    fn loose_subs_file_for_another_episode_is_skipped() {
+        let disc = discovery_all_enabled();
+        let video = "Show.S01E05.1080p.mkv";
+        for other in ["Subs/Show.S01E04.eng.srt", "Subs/S01E04.eng.srt"] {
+            assert_eq!(found(&disc, video, &[other]), pairs(&[]), "{other}");
+        }
+        for same in ["Show.S01E05.eng.srt", "S01E05.eng.srt"] {
+            assert_eq!(
+                found(&disc, video, &[&format!("Subs/{same}")]),
+                pairs(&[(same, "Out.eng.srt")])
+            );
+        }
+    }
+
+    #[test]
+    fn appledouble_files_are_ignored() {
+        assert_eq!(
+            found(
+                &discovery_all_enabled(),
+                "V.mkv",
+                &["V/._2_eng.srt", "V/2_eng.srt"]
+            ),
+            pairs(&[("2_eng.srt", "Out.eng.srt")])
+        );
+    }
+
+    #[test]
+    fn existing_methods_beat_folder_on_same_target() {
+        let disc = discovery_all_enabled();
+        assert_eq!(
+            found(&disc, "V.mkv", &["V.en.srt", "V/2_eng.SRT"]),
+            pairs(&[("V.en.srt", "Out.eng.srt")])
+        );
+        assert_eq!(
+            found(&disc, "V.mkv", &["English/V.srt", "Subs/2_eng.srt"]),
+            pairs(&[("V.srt", "Out.eng.srt")])
+        );
+    }
+
+    #[test]
+    fn folder_idx_sub_pairs_stay_together() {
+        let disc = discovery_all_enabled();
+        assert_eq!(
+            found(
+                &disc,
+                "V.mkv",
+                &["V/2_eng.idx", "V/2_eng.sub", "V/3_eng.idx", "V/3_eng.sub"]
+            ),
+            pairs(&[("2_eng.idx", "Out.eng.idx"), ("2_eng.sub", "Out.eng.sub")])
+        );
+        assert_eq!(
+            found(&disc, "V.mkv", &["Subs/V.idx", "Subs/V.sub"]),
+            pairs(&[("V.idx", "Out.idx"), ("V.sub", "Out.sub")])
+        );
+        assert_eq!(
+            found(&disc, "V.mkv", &["V.en.idx", "V.en.sub", "V/2_eng.sub"]),
+            pairs(&[("V.en.idx", "Out.eng.idx")])
+        );
+    }
+
+    #[test]
+    fn video_named_folder_is_not_a_language_folder() {
+        let dir = TempDir::new().unwrap();
+        let media_dir = dir.path().join("media");
+        touch(&media_dir.join("It.mkv"));
+        touch(&media_dir.join("It/It.srt"));
+
+        let results = discovery_all_enabled().discover_for_video(
+            &media_dir.join("It.mkv"),
+            "It",
+            Path::new(""),
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].discovery_method, DiscoveryMethod::SubsSubfolder);
+        assert_eq!(results[0].language, "und");
     }
 }
