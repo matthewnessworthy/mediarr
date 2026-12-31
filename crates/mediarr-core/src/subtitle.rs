@@ -1027,6 +1027,22 @@ mod tests {
     }
 
     #[test]
+    fn hi_sidecar_is_renamed_with_sdh_suffix() {
+        let dir = TempDir::new().unwrap();
+        touch(&dir.path().join("Movie.mkv"));
+        touch(&dir.path().join("Movie.en.hi.srt"));
+
+        let results = discovery_all_enabled().discover_for_video(
+            &dir.path().join("Movie.mkv"),
+            "Movie",
+            Path::new(""),
+        );
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].proposed_path, PathBuf::from("Movie.eng.sdh.srt"));
+    }
+
+    #[test]
     fn path_uses_iso_639_2b_code() {
         let path = generate_proposed_path(Path::new(""), "Movie", "eng", None, "srt");
         // Should use 2-letter code

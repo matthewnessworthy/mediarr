@@ -178,8 +178,8 @@ impl fmt::Display for SubtitleType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SubtitleType::Forced => write!(f, "forced"),
-            SubtitleType::Sdh => write!(f, "sdh"),
-            SubtitleType::Hi => write!(f, "hi"),
+            // Players can read a bare "hi" as Hindi, so HI is written as "sdh" too.
+            SubtitleType::Sdh | SubtitleType::Hi => write!(f, "sdh"),
             SubtitleType::Commentary => write!(f, "commentary"),
         }
     }
@@ -710,7 +710,7 @@ mod tests {
     fn subtitle_type_display() {
         assert_eq!(SubtitleType::Forced.to_string(), "forced");
         assert_eq!(SubtitleType::Sdh.to_string(), "sdh");
-        assert_eq!(SubtitleType::Hi.to_string(), "hi");
+        assert_eq!(SubtitleType::Hi.to_string(), "sdh");
         assert_eq!(SubtitleType::Commentary.to_string(), "commentary");
     }
 
