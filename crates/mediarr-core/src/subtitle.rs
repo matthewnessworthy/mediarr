@@ -153,7 +153,7 @@ impl SubtitleDiscovery {
             .pre_language
             .unwrap_or_else(|| detect_language(filename, video_stem));
 
-        let subtitle_type = detect_subtitle_type(filename);
+        let subtitle_type = detect_subtitle_type(filename, video_stem);
 
         let extension = raw
             .source_path
@@ -449,6 +449,12 @@ fn match_language_token(token: &str) -> Option<String> {
     Some(to_639_2b(lang))
 }
 
+/// The subtitle's file name without its extension and leading `video_stem`.
+fn subtitle_tail<'a>(filename: &'a str, video_stem: &str) -> &'a str {
+    let name = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
+    name.strip_prefix(video_stem).unwrap_or(name)
+}
+
 /// Detect a subtitle's language from the tail of its filename.
 ///
 /// If the subtitle name starts with `video_stem` only the remainder is
@@ -457,16 +463,16 @@ fn match_language_token(token: &str) -> Option<String> {
 /// first remaining segment is the only candidate. Returns an ISO 639-2/B code,
 /// or "und" when undetermined.
 fn detect_language(filename: &str, video_stem: &str) -> String {
-    let name = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
-    let tail = name.strip_prefix(video_stem).unwrap_or(name);
-
-    let candidate = tail.split('.').rev().find(|segment| {
-        let lower = segment.to_lowercase();
-        segment.chars().any(char::is_alphabetic)
-            && !TYPE_INDICATORS
-                .iter()
-                .any(|(ind, _)| ind.split('.').any(|word| word == lower))
-    });
+    let candidate = subtitle_tail(filename, video_stem)
+        .split('.')
+        .rev()
+        .find(|segment| {
+            let lower = segment.to_lowercase();
+            segment.chars().any(char::is_alphabetic)
+                && !TYPE_INDICATORS
+                    .iter()
+                    .any(|(ind, _)| ind.split('.').any(|word| word == lower))
+        });
 
     candidate
         .and_then(detect_language_from_string)
@@ -484,30 +490,25 @@ fn detect_language_from_string(s: &str) -> Option<String> {
         .find_map(match_language_token)
 }
 
-/// Detect subtitle type from filename indicators.
+/// Detect subtitle type from the words after `video_stem` in the filename.
 ///
-/// Checks filename segments (split on `.`) against known type indicators.
-fn detect_subtitle_type(filename: &str) -> Option<SubtitleType> {
-    let lower = filename.to_lowercase();
-    let segments: Vec<&str> = lower.split('.').collect();
+/// Only whole words count, so "Machinist" and "chi" are not `hi`. The first
+/// match in [`TYPE_INDICATORS`] order wins, so a track marked both SDH and
+/// forced is forced.
+fn detect_subtitle_type(filename: &str, video_stem: &str) -> Option<SubtitleType> {
+    let tail = subtitle_tail(filename, video_stem).to_lowercase();
+    let words: Vec<&str> = tail
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
 
-    for segment in &segments {
-        for (indicator, sub_type) in TYPE_INDICATORS {
-            if segment == indicator {
-                return Some(*sub_type);
-            }
-        }
-    }
-
-    // Also check for multi-segment indicators like "hearing.impaired"
-    let joined = segments.join(".");
-    for (indicator, sub_type) in TYPE_INDICATORS {
-        if joined.contains(indicator) {
-            return Some(*sub_type);
-        }
-    }
-
-    None
+    TYPE_INDICATORS
+        .iter()
+        .find(|(indicator, _)| {
+            let wanted: Vec<&str> = indicator.split('.').collect();
+            words.windows(wanted.len()).any(|w| w == wanted)
+        })
+        .map(|(_, sub_type)| *sub_type)
 }
 
 /// Generate a proposed subtitle path from video output directory, stem, language, type, and extension.
@@ -873,31 +874,31 @@ mod tests {
 
     #[test]
     fn type_detects_forced() {
-        let t = detect_subtitle_type("Movie.en.forced.srt");
+        let t = detect_subtitle_type("Movie.en.forced.srt", "Movie");
         assert_eq!(t, Some(SubtitleType::Forced));
     }
 
     #[test]
     fn type_detects_sdh() {
-        let t = detect_subtitle_type("Movie.en.sdh.srt");
+        let t = detect_subtitle_type("Movie.en.sdh.srt", "Movie");
         assert_eq!(t, Some(SubtitleType::Sdh));
     }
 
     #[test]
     fn type_detects_hi() {
-        let t = detect_subtitle_type("Movie.en.hi.srt");
+        let t = detect_subtitle_type("Movie.en.hi.srt", "Movie");
         assert_eq!(t, Some(SubtitleType::Hi));
     }
 
     #[test]
     fn type_detects_commentary() {
-        let t = detect_subtitle_type("Movie.en.commentary.srt");
+        let t = detect_subtitle_type("Movie.en.commentary.srt", "Movie");
         assert_eq!(t, Some(SubtitleType::Commentary));
     }
 
     #[test]
     fn type_none_when_absent() {
-        let t = detect_subtitle_type("Movie.en.srt");
+        let t = detect_subtitle_type("Movie.en.srt", "Movie");
         assert_eq!(t, None);
     }
 
@@ -996,20 +997,52 @@ mod tests {
 
     #[test]
     fn type_detects_hearing_impaired_multi_segment() {
-        let t = detect_subtitle_type("Movie.en.hearing.impaired.srt");
+        let t = detect_subtitle_type("Movie.en.hearing.impaired.srt", "Movie");
         assert_eq!(t, Some(SubtitleType::Hi));
     }
 
     #[test]
     fn type_detection_is_case_insensitive() {
-        let t = detect_subtitle_type("Movie.en.FORCED.srt");
+        let t = detect_subtitle_type("Movie.en.FORCED.srt", "Movie");
         assert_eq!(t, Some(SubtitleType::Forced));
     }
 
     #[test]
     fn type_none_for_plain_language_only() {
-        let t = detect_subtitle_type("Movie.en.srt");
+        let t = detect_subtitle_type("Movie.en.srt", "Movie");
         assert_eq!(t, None);
+    }
+
+    #[test]
+    fn type_matches_whole_words_only() {
+        for (filename, video_stem, want) in [
+            ("The.Machinist.en.srt", "The.Machinist", None),
+            ("Forced.Entry.en.srt", "Forced.Entry", None),
+            ("4_chi.srt", "Movie", None),
+            ("2_eng.srt", "Movie", None),
+            (
+                "2_eng,English [CC][SDH].srt",
+                "Movie",
+                Some(SubtitleType::Sdh),
+            ),
+            ("3_eng,SDH.srt", "Movie", Some(SubtitleType::Sdh)),
+            (
+                "Movie.en.hearing.impaired.srt",
+                "Movie",
+                Some(SubtitleType::Hi),
+            ),
+            (
+                "Movie.en.sdh.forced.srt",
+                "Movie",
+                Some(SubtitleType::Forced),
+            ),
+        ] {
+            assert_eq!(
+                detect_subtitle_type(filename, video_stem),
+                want,
+                "{filename}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
