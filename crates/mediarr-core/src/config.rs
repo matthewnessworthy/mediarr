@@ -57,7 +57,8 @@ pub struct SubtitleConfig {
     pub enabled: bool,
     /// Which discovery methods are active.
     pub discovery: DiscoveryToggles,
-    /// Ordered list of preferred ISO 639-1 language codes (D-05, D-06).
+    /// Languages taken from subtitle folders, as ISO 639 codes or English
+    /// names. Empty means all languages.
     pub preferred_languages: Vec<String>,
 }
 
@@ -91,7 +92,7 @@ impl Default for SubtitleConfig {
         Self {
             enabled: true,
             discovery: DiscoveryToggles::default(),
-            preferred_languages: Vec::new(),
+            preferred_languages: vec!["en".to_string()],
         }
     }
 }
@@ -324,9 +325,9 @@ mod tests {
     }
 
     #[test]
-    fn default_preferred_languages_empty() {
+    fn default_preferred_languages_english() {
         let config = Config::default();
-        assert!(config.subtitles.preferred_languages.is_empty());
+        assert_eq!(config.subtitles.preferred_languages, vec!["en"]);
     }
 
     // -- TOML round-trip --

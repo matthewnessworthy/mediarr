@@ -34,7 +34,7 @@ series = "{Title} ({year})/{Title} ({year}) - S{season:02}E{episode:02}.{ext}"
 [subtitles]
 enabled = true
 naming_pattern = "{video_name}.{lang}.{type}.{ext}"
-preferred_languages = []
+preferred_languages = ["en"]
 non_preferred_action = "Ignore"
 
 [subtitles.discovery]
@@ -119,7 +119,7 @@ When a variable resolves to an empty string, adjacent dots are collapsed to prev
 |---------|------|----------|---------|-------------|
 | `subtitles.enabled` | Boolean | No | `true` | Enable subtitle discovery during scans. |
 | `subtitles.naming_pattern` | String | No | `{video_name}.{lang}.{type}.{ext}` | Template for subtitle output names. Variables: `{video_name}`, `{lang}`, `{type}`, `{ext}`. |
-| `subtitles.preferred_languages` | Array of strings | No | `[]` (empty) | Ordered list of preferred ISO 639-1 language codes (e.g., `["en", "ja"]`). |
+| `subtitles.preferred_languages` | Array of strings | No | `["en"]` | Languages taken from subtitle folders, as ISO 639 codes or English names (e.g., `["en", "Japanese"]`). `[]` means all languages. Subtitles found by the other discovery methods are not filtered. |
 | `subtitles.non_preferred_action` | Enum | No | `Ignore` | What to do with subtitles not in the preferred languages list. Values: `Ignore`, `Backup`, `KeepAll`, `Review`. |
 | `subtitles.backup_path` | String (path) | No | *none* | Backup directory for non-preferred subtitles when `non_preferred_action = "Backup"`. |
 
@@ -128,7 +128,7 @@ When a variable resolves to an empty string, adjacent dots are collapsed to prev
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `subtitles.discovery.sidecar` | Boolean | `true` | Discover subtitle files in the same directory with matching filename stem. |
-| `subtitles.discovery.subs_subfolder` | Boolean | `true` | Discover subtitles in `Subs/`, `Subtitles/`, or `Sub/` subfolders. |
+| `subtitles.discovery.subs_subfolder` | Boolean | `true` | Discover subtitles in `Subs/`, `Subtitles/`, or `Sub/` subfolders, and in a folder named after the video, beside it or inside `Subs/`. SDH/HI subtitles are used only when there is no plain subtitle in that language. |
 | `subtitles.discovery.nested_language_folders` | Boolean | `true` | Discover subtitles in language-named subfolders (e.g., `English/`). |
 | `subtitles.discovery.vobsub_pairs` | Boolean | `true` | Discover VobSub pairs (`.idx` + `.sub` files). |
 
@@ -221,7 +221,7 @@ All default values in one place, as defined in the source code (`crates/mediarr-
 | `templates.series` | `{Title} ({year})/{Title} ({year}) - S{season:02}E{episode:02}.{ext}` |
 | `subtitles.enabled` | `true` |
 | `subtitles.naming_pattern` | `{video_name}.{lang}.{type}.{ext}` |
-| `subtitles.preferred_languages` | `[]` (empty) |
+| `subtitles.preferred_languages` | `["en"]` |
 | `subtitles.non_preferred_action` | `Ignore` |
 | `subtitles.backup_path` | *none* |
 | `subtitles.discovery.sidecar` | `true` |

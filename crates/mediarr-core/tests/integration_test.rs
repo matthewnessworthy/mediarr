@@ -420,3 +420,56 @@ fn test_subtitle_discover_plan_rename_pipeline() {
         sub_filename
     );
 }
+
+#[test]
+fn test_folder_subtitles_land_beside_in_place_episode() {
+    let root = TempDir::new().unwrap();
+    let oz = root.path().join("Oz");
+    let first = "Oz.S01E01.1080p.WEBRip.x265-KONTRAST";
+    let second = "Oz.S06E04.1080p.WEBRip.x265-KONTRAST";
+    let second_subs = oz.join("Subs").join(second);
+    fs::create_dir_all(oz.join(first)).unwrap();
+    fs::create_dir_all(&second_subs).unwrap();
+    for path in [
+        oz.join(format!("{first}.mp4")),
+        oz.join(first).join("2_eng,English [CC][SDH].srt"),
+        oz.join(format!("{second}.mp4")),
+        second_subs.join("2_eng.srt"),
+        second_subs.join("3_eng,SDH.srt"),
+        second_subs.join("4_fre.srt"),
+    ] {
+        fs::write(&path, path.to_str().unwrap()).unwrap();
+    }
+
+    let config = Config::default();
+    let results = Scanner::new(config.clone()).scan_folder(&oz).unwrap();
+    assert_eq!(results.len(), 2);
+
+    let mut entries = Vec::new();
+    for result in &results {
+        entries.push(RenamePlanEntry {
+            source_path: result.source_path.clone(),
+            dest_path: result.proposed_path.clone(),
+        });
+        for sub in &result.subtitles {
+            entries.push(RenamePlanEntry {
+                source_path: sub.source_path.clone(),
+                dest_path: sub.proposed_path.clone(),
+            });
+        }
+    }
+    let exec_results = Renamer::from_config(&config.general).execute(&RenamePlan { entries });
+    assert_eq!(exec_results.len(), 4);
+    assert!(exec_results.iter().all(|r| r.success), "{exec_results:?}");
+
+    for name in [
+        "Oz - S01E01.mp4",
+        "Oz - S01E01.eng.sdh.srt",
+        "Oz - S06E04.mp4",
+        "Oz - S06E04.eng.srt",
+    ] {
+        assert!(oz.join(name).exists(), "missing {name}");
+    }
+    assert!(second_subs.join("3_eng,SDH.srt").exists());
+    assert!(second_subs.join("4_fre.srt").exists());
+}

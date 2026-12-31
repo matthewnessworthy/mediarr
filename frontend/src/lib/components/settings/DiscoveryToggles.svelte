@@ -19,7 +19,7 @@
 		{
 			key: 'subs_subfolder' as const,
 			label: 'Subs subfolder',
-			desc: 'Look in Subs/ and Subtitles/ folders',
+			desc: 'Look in Subs/, Subtitles/ and folders named after the video',
 		},
 		{
 			key: 'nested_language_folders' as const,
